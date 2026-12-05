@@ -1,0 +1,72 @@
+name: Publish release
+
+# TonePane's private release tooling pushes one commit adding
+# dist/{appcast.xml,TonePane-<version>.zip,TonePane.dmg} on top of main to the branch
+# incoming/v<version>, using this repository's write deploy key. This job turns it into the
+# GitHub Release v<version> (tagged on main, marked latest) and deletes the branch, so release
+# files don't stay in git history. Installed apps verify each update with TonePane's EdDSA key.
+on:
+  push:
+    branches: ["incoming/v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Validate release files
+        id: check
+        run: |
+          version="${GITHUB_REF_NAME#incoming/v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]{1,2}\.[0-9]{1,2}$ ]] || { echo "::error::Unexpected branch $GITHUB_REF_NAME"; exit 1; }
+          git fetch --quiet --depth 1 origin main
+          [[ "$(git rev-parse HEAD^)" == "$(git rev-parse FETCH_HEAD)" ]] || {
+            echo "::error::The branch must be exactly one commit on top of main."
+            exit 1
+          }
+          expected="$(printf 'A\tdist/%s\n' appcast.xml "TonePane-$version.zip" TonePane.dmg | sort)"
+          actual="$(git diff --no-renames --name-status HEAD^ HEAD | sort)"
+          [[ "$actual" == "$expected" ]] || { echo "::error::Unexpected changes:"; echo "$actual"; exit 1; }
+          feed=dist/appcast.xml
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/TonePane-$version.zip"
+          grep -q "<sparkle:shortVersionString>$version</sparkle:shortVersionString>" "$feed"
+          grep -q "url=\"$url\"" "$feed"
+          grep -q 'sparkle:edSignature="' "$feed"
+          grep -q '<!-- sparkle-signatures:' "$feed"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          files=(dist/appcast.xml "dist/TonePane-$VERSION.zip" dist/TonePane.dmg)
+          if draft="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            [[ "$draft" == true ]] || { echo "::error::$tag is already published."; exit 1; }
+            gh release upload "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --draft --target main \
+              --title "TonePane $VERSION" --notes-file - <<NOTES
+          **Install:** open \`TonePane.dmg\` and drag TonePane onto Applications. Requires macOS 26 or later.
+
+          TonePane is not notarized by Apple, so macOS blocks the first launch: open it once, then choose
+          **System Settings → Privacy & Security → Open Anyway**. Installed copies update themselves
+          (**TonePane → Check for Updates…**) without this step.
+          NOTES
+          fi
+          # Publishing last makes the new feed, archive and DMG go live together.
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/incoming/$tag"
